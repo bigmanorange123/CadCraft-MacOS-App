@@ -1,8 +1,7 @@
 /**
  * OAuth 2.1 authorization server for the public MCP endpoint.
  *
- *  - Claude registers via Client ID Metadata Documents (CIMD, current spec) or
- *    Dynamic Client Registration (deprecated, kept for compatibility).
+ *  - OAuth clients register via Client ID Metadata Documents (CIMD) or Dynamic Client Registration.
  *  - PKCE (S256) is mandatory; tokens are bound to our resource URL (RFC 8707).
  *  - There is NO password. Every authorization has to be approved by the person at the Mac.
  *  - Tokens, codes and refresh tokens are stored as SHA-256 hashes only.
@@ -28,11 +27,28 @@ export const SCOPE = "cadcraft";
 const CODE_TTL = 60_000, ACCESS_TTL = 3600_000, REFRESH_TTL = 30 * 86400_000, PENDING_TTL = 5 * 60_000;
 const MAX_CLIENTS = 25, MAX_PENDING = 5;
 
-/** Hosts we recognise as Claude. Anything else is shown to the user as "unrecognised". */
+/** Exact callbacks we recognise. Anything else is shown to the user as "unrecognised". */
 const TRUSTED_REDIRECTS = new Set([
   "https://claude.ai/api/mcp/auth_callback",
   "https://claude.com/api/mcp/auth_callback",
+  "https://chatgpt.com/connector_platform_oauth_redirect",
 ]);
+
+function isChatGPTCallback(uri: string): boolean {
+  try {
+    const url = new URL(uri);
+    return url.origin === "https://chatgpt.com" &&
+      (url.pathname === "/connector_platform_oauth_redirect" ||
+        /^\/connector\/oauth\/[A-Za-z0-9_-]+$/.test(url.pathname)) &&
+      !url.search && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedRedirect(uri: string): boolean {
+  return TRUSTED_REDIRECTS.has(uri) || isChatGPTCallback(uri);
+}
 
 export interface PendingApproval {
   id: string; clientName: string; redirectHost: string; trusted: boolean;
@@ -85,6 +101,8 @@ export interface ProviderOptions {
   issuer: string;
   /** Allow http://localhost redirects (tests / local mode only) */
   allowLoopbackRedirects?: boolean;
+  /** Override metadata fetching in tests; production uses the SSRF-protected HTTPS fetcher. */
+  fetchClientMetadata?: (url: URL) => Promise<unknown>;
 }
 
 export class LocalOAuthProvider extends EventEmitter implements OAuthServerProvider {
@@ -94,7 +112,7 @@ export class LocalOAuthProvider extends EventEmitter implements OAuthServerProvi
   constructor(private o: ProviderOptions) { super(); }
 
   private redirectOk(uri: string): boolean {
-    if (TRUSTED_REDIRECTS.has(uri)) return true;
+    if (isTrustedRedirect(uri)) return true;
     try {
       const u = new URL(uri);
       if (u.hash) return false;
@@ -103,9 +121,9 @@ export class LocalOAuthProvider extends EventEmitter implements OAuthServerProvi
     } catch { return false; }
   }
 
-  /** DCR is open to the whole internet: Claude's callbacks only (plus loopback in dev/test). */
+  /** DCR is public, so permit only recognized provider callbacks (plus loopback in dev/test). */
   private dcrRedirectOk(uri: string): boolean {
-    if (TRUSTED_REDIRECTS.has(uri)) return true;
+    if (isTrustedRedirect(uri)) return true;
     if (!this.o.allowLoopbackRedirects) return false;
     try { const u = new URL(uri); return u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname); } catch { return false; }
   }
@@ -118,7 +136,7 @@ export class LocalOAuthProvider extends EventEmitter implements OAuthServerProvi
         return this.o.store.s.clients[id];
       },
       registerClient: (meta) => {
-        // DCR is open to the internet, so only accept Claude's callbacks (or loopback in dev).
+        // DCR is public, so accept only known provider callbacks (or loopback in dev).
         const uris = meta.redirect_uris ?? [];
         if (!uris.length || uris.length > 5 || !uris.every((u) => this.dcrRedirectOk(String(u))))
           throw new InvalidClientMetadataError("redirect_uris not allowed");
@@ -141,10 +159,14 @@ export class LocalOAuthProvider extends EventEmitter implements OAuthServerProvi
     try { url = new URL(id); } catch { return undefined; }
     if (url.protocol !== "https:" || url.username || url.password || url.hash || url.pathname === "/" || isIP(url.hostname.replace(/^\[|\]$/g, ""))) return undefined;
     try {
-      const doc = (await fetchSmallJson(url)) as any;
+      const doc = (await (this.o.fetchClientMetadata ?? fetchSmallJson)(url)) as any;
       if (doc.client_id !== id || !Array.isArray(doc.redirect_uris) || !doc.redirect_uris.length || doc.redirect_uris.length > 10) return undefined;
       if (!doc.redirect_uris.every((u: unknown) => typeof u === "string" && this.redirectOk(u))) return undefined;
-      if (doc.client_secret || (doc.token_endpoint_auth_method && doc.token_endpoint_auth_method !== "none")) return undefined; // public clients only
+      const supportedMethods = doc.token_endpoint_auth_methods_supported;
+      const supportsPublicClient = Array.isArray(supportedMethods)
+        ? supportedMethods.includes("none")
+        : doc.token_endpoint_auth_method === undefined || doc.token_endpoint_auth_method === "none";
+      if (doc.client_secret || !supportsPublicClient) return undefined;
       const info: OAuthClientInformationFull = {
         client_id: id, redirect_uris: doc.redirect_uris, token_endpoint_auth_method: "none",
         grant_types: ["authorization_code", "refresh_token"], response_types: ["code"],
@@ -167,7 +189,7 @@ export class LocalOAuthProvider extends EventEmitter implements OAuthServerProvi
     const p: Pending = {
       id, clientId: client.client_id, clientName: client.client_name ?? "Unnamed client",
       redirectUri: params.redirectUri, redirectHost: new URL(params.redirectUri).host,
-      trusted: TRUSTED_REDIRECTS.has(params.redirectUri), state: params.state, codeChallenge: params.codeChallenge,
+      trusted: isTrustedRedirect(params.redirectUri), state: params.state, codeChallenge: params.codeChallenge,
       matchCode, createdAt: Date.now(), status: "pending",
     };
     this.pending.set(id, p);

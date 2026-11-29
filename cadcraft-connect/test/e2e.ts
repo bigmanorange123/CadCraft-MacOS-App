@@ -7,7 +7,7 @@ process.env.CADCRAFT_CONNECT_HOME = mkdtempSync(join(tmpdir(), "ccc-"));
 const { ConnectService } = await import("../src/service.js");
 const { McpLogin } = await import("../src/mcpLogin.js");
 const { Store, plainVault } = await import("../src/state.js");
-const { isPublicAddress } = await import("../src/oauthServer.js");
+const { isPublicAddress, LocalOAuthProvider } = await import("../src/oauthServer.js");
 const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
 const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
 
@@ -49,7 +49,64 @@ ok(asm.code_challenge_methods_supported?.join() === "S256" && asm.client_id_meta
 // --- registration abuse
 r = await fetch(`${BASE}/register`, { method: "POST", headers: { "content-type": "application/json" },
   body: JSON.stringify({ redirect_uris: ["https://evil.example/cb"], client_name: "x" }) });
-ok(r.status === 400, "DCR with a non-Claude redirect_uri is rejected");
+ok(r.status === 400, "DCR with an unrecognized redirect_uri is rejected");
+
+const chatgptClientId = "https://chatgpt.com/oauth/client.json";
+const chatgptProvider = new LocalOAuthProvider({
+  store: new Store(join(process.env.CADCRAFT_CONNECT_HOME!, "chatgpt.json")),
+  resourceUrl: url,
+  issuer: BASE,
+  fetchClientMetadata: async (metadataURL) => metadataURL.href === chatgptClientId ? {
+    client_id: chatgptClientId,
+    client_name: "ChatGPT",
+    redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+    token_endpoint_auth_method: "private_key_jwt",
+    token_endpoint_auth_methods_supported: ["none", "private_key_jwt"],
+    grant_types: ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"],
+    response_types: ["code"],
+    jwks_uri: "https://chatgpt.com/oauth/jwks.json"
+  } : undefined
+});
+const chatgptCimd = await chatgptProvider.clientsStore.getClient(chatgptClientId);
+ok(
+  chatgptCimd?.client_name === "ChatGPT" &&
+    chatgptCimd.token_endpoint_auth_method === "none" &&
+    chatgptCimd.redirect_uris.includes("https://chatgpt.com/connector_platform_oauth_redirect"),
+  "ChatGPT CIMD is accepted using the shared public-client method despite its private_key_jwt preference"
+);
+const chatgptDcr = await chatgptProvider.clientsStore.registerClient!({
+  client_name: "ChatGPT",
+  redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+  token_endpoint_auth_method: "none"
+});
+ok(
+  (await chatgptProvider.clientsStore.getClient(chatgptDcr.client_id))?.client_name === "ChatGPT",
+  "ChatGPT's documented stable callback is accepted for dynamic registration"
+);
+const callbackIdClient = await chatgptProvider.clientsStore.registerClient!({
+  client_name: "ChatGPT",
+  redirect_uris: ["https://chatgpt.com/connector/oauth/callback_123"],
+  token_endpoint_auth_method: "none"
+});
+ok(
+  (await chatgptProvider.clientsStore.getClient(callbackIdClient.client_id)) !== undefined,
+  "ChatGPT's callback-ID redirect is accepted for existing connection modes"
+);
+const privateKeyOnlyProvider = new LocalOAuthProvider({
+  store: new Store(join(process.env.CADCRAFT_CONNECT_HOME!, "chatgpt-private-key-only.json")),
+  resourceUrl: url,
+  issuer: BASE,
+  fetchClientMetadata: async () => ({
+    client_id: chatgptClientId,
+    redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+    token_endpoint_auth_method: "private_key_jwt",
+    token_endpoint_auth_methods_supported: ["private_key_jwt"]
+  })
+});
+ok(
+  await privateKeyOnlyProvider.clientsStore.getClient(chatgptClientId) === undefined,
+  "CIMD clients requiring unsupported private_key_jwt authentication remain rejected"
+);
 const bad = new URL(`${BASE}/authorize`);
 bad.search = new URLSearchParams({ response_type: "code", client_id: "https://localhost/client.json", redirect_uri: "https://localhost/cb", code_challenge: "x".repeat(43), code_challenge_method: "S256" }).toString();
 r = await fetch(bad, { redirect: "manual" });

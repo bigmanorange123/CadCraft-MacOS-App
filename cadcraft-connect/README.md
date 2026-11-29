@@ -71,7 +71,7 @@ CadCraft tools can modify or save drawings, so only approve Claude sessions you 
 | Concern | What it does |
 |---|---|
 | Spec | MCP 2026-07-28 authorization: bridge is an OAuth 2.1 resource server; RFC 9728 protected-resource metadata + `WWW-Authenticate` challenge; RFC 8414 AS metadata |
-| Client registration | Client ID Metadata Documents (current) and Dynamic Client Registration (deprecated, kept for compatibility). DCR only accepts Claude's callback URLs |
+| Client registration | Client ID Metadata Documents (CIMD) and Dynamic Client Registration. ChatGPT CIMD may prefer `private_key_jwt`; the server selects `none` when it is also offered, and DCR accepts only recognized Claude/ChatGPT callbacks |
 | Who may connect | **Nobody without a click on your Mac.** Each authorization shows a prompt in the app with a 6-digit code that must match the one in the browser |
 | Tokens | PKCE S256 only; audience-bound to `https://host/mcp` (RFC 8707); 1 h access, 30 d refresh, refresh rotation with reuse-revokes-grant; stored only as SHA-256 hashes |
 | Codes | 60 s, single use; burned if PKCE is attempted twice |
